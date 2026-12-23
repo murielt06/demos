@@ -98,24 +98,30 @@ async function runSync(full = true) {
       ON CONFLICT(id) DO UPDATE SET email=excluded.email,first=excluded.first,last=excluded.last,full=excluded.full,job=excluded.job,
       linkedin=excluded.linkedin,li_key=excluded.li_key,unsub=excluded.unsub,seen=excluded.seen,
       company=COALESCE(NULLIF(excluded.company,''),contacts.company)`);
-    let total = 0;
-    for (let off = 0; off < 200000; off += 500) {
-      const b = await lemlist(`/v2/contacts?limit=500&offset=${off}&sortBy=createdAt&sortOrder=asc`);
-      const rows = b.data || [];
-      db.exec('BEGIN');
-      for (const c of rows) upc.run(c._id, c.email || '', c.firstName || '', c.lastName || '', c.fullName || '', c.jobTitle || '', c.companyName || '',
-        c.linkedinUrl || '', liKey(c.linkedinUrl), c.createdAt || '', c.unsubscribed ? 1 : 0, now());
-      db.exec('COMMIT');
-      total = b.total || total;
-      sync.step = `Contacts ${Math.min(off + 500, total)} / ${total}`;
-      if (rows.length < 500) break;
+    // L'API lemlist ne laisse lire que 10 000 contacts par tri : on lit les plus recents puis les plus anciens.
+    let total = 0, done = 0;
+    for (const order of ['desc', 'asc']) {
+      for (let off = 0; off + 500 <= 10000; off += 500) {
+        const b = await lemlist(`/v2/contacts?limit=500&offset=${off}&sortBy=createdAt&sortOrder=${order}`);
+        const rows = b.data || [];
+        db.exec('BEGIN');
+        for (const c of rows) upc.run(c._id, c.email || '', c.firstName || '', c.lastName || '', c.fullName || '', c.jobTitle || '', c.companyName || '',
+          c.linkedinUrl || '', liKey(c.linkedinUrl), c.createdAt || '', c.unsubscribed ? 1 : 0, now());
+        db.exec('COMMIT');
+        total = b.total || total; done += rows.length;
+        sync.step = `Contacts ${Math.min(done, total)} / ${total}`;
+        if (rows.length < 500) break;
+      }
+      if (total <= 10000) break;
     }
+    kvSet('lemlist_total', total);
 
     // Sequences et contacts de chaque campagne
     const list = db.prepare('SELECT id,name,archived FROM campaigns ORDER BY created DESC').all();
     const upl = db.prepare(`INSERT INTO leads(campaign_id,lead_id,contact_id,email,li_key,first,last,job,company,linkedin,state) VALUES(?,?,?,?,?,?,?,?,?,?,?)
       ON CONFLICT(campaign_id,lead_id) DO UPDATE SET contact_id=excluded.contact_id,email=excluded.email,li_key=excluded.li_key,state=excluded.state,
       first=excluded.first,last=excluded.last,job=excluded.job,company=excluded.company,linkedin=excluded.linkedin`);
+    const addFromLead = db.prepare(`INSERT OR IGNORE INTO contacts(id,email,first,last,full,job,company,linkedin,li_key,created,seen) VALUES(?,?,?,?,?,?,?,?,?,?,?)`);
     const fillCompany = db.prepare(`UPDATE contacts SET company=? WHERE id=? AND (company IS NULL OR company='')`);
     let i = 0;
     for (const c of list) {
@@ -133,6 +139,8 @@ async function runSync(full = true) {
             upl.run(c.id, l._id || '', l.lemlistContactId || '', l.email || '', liKey(l.linkedinUrl), l.firstName || '', l.lastName || '',
               l.jobTitle || '', l.companyName || '', l.linkedinUrl || '', l.state || '');
             if (l.lemlistContactId && l.companyName) fillCompany.run(l.companyName, l.lemlistContactId);
+            if (l.lemlistContactId) addFromLead.run(l.lemlistContactId, l.email || '', l.firstName || '', l.lastName || '', [l.firstName, l.lastName].filter(Boolean).join(' '),
+              l.jobTitle || '', l.companyName || '', l.linkedinUrl || '', liKey(l.linkedinUrl), now(), now());
           }
           db.exec('COMMIT');
         }
@@ -263,7 +271,7 @@ async function api(req, res, url) {
 
   if (p === '/api/etat') {
     const n = db.prepare('SELECT count(*) n FROM contacts').get().n;
-    return send(res, 200, { sync, contacts: n, tags: db.prepare('SELECT tag, count(*) n FROM tags GROUP BY tag ORDER BY tag').all(),
+    return send(res, 200, { sync, contacts: n, lemlistTotal: +(kvGet('lemlist_total') || 0), tags: db.prepare('SELECT tag, count(*) n FROM tags GROUP BY tag ORDER BY tag').all(),
       labels: [...new Set(db.prepare('SELECT labels FROM campaigns').all().flatMap(r => JSON.parse(r.labels || '[]')))].sort(),
       statuts: db.prepare(`SELECT statut, count(*) n FROM mine WHERE statut<>'' GROUP BY statut`).all() });
   }
