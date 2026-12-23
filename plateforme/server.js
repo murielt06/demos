@@ -409,7 +409,13 @@ async function api(req, res, url) {
 const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, 'http://x');
   try {
-    if (url.pathname === '/sante') return send(res, 200, 'ok', 'text/plain');
+    if (url.pathname === '/sante') {
+      const k = url.searchParams.get('k') || '';
+      if (!BRIDGE_TOKEN || k !== BRIDGE_TOKEN) return send(res, 200, 'ok', 'text/plain');
+      const n = t => db.prepare(`SELECT count(*) n FROM ${t}`).get().n;
+      return send(res, 200, { sync, contacts: n('contacts'), campaigns: n('campaigns'), leads: n('leads'), convs: n('convs'),
+        sequences: db.prepare("SELECT count(*) n FROM campaigns WHERE sequence IS NOT NULL").get().n, motDePasse: !!kvGet('pw'), lemlistTotal: kvGet('lemlist_total') });
+    }
     if (url.pathname === '/premiere-connexion') {
       if (kvGet('pw') || !SETUP_TOKEN) return send(res, 410, page('Lien utilisé', '<form><h1>Lien déjà utilisé</h1><p>Ton mot de passe est déjà créé.</p><a href="/connexion">Se connecter</a></form>'), 'text/html; charset=utf-8');
       const t = url.searchParams.get('t') || '';
